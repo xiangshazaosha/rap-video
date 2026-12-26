@@ -6,3 +6,4 @@ __pycache__/
 output/
 *.log
 dist/
+.rap-video.local.json

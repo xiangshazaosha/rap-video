@@ -30,7 +30,7 @@ def render(tokens):
         lines.append(f"{t.get('text', '')} [{time}]（{origin}）")
     return '\n'.join(lines + [END])
 
-def check(shot, prompt=None, profile=None):
+def check(shot, prompt=None, profile=None, *, check_trim=False):
     issues=[]
     tokens=shot.get('word_timeline')
     if not isinstance(tokens,list):
@@ -48,6 +48,8 @@ def check(shot, prompt=None, profile=None):
             issues.append('内容时长或补零映射无效')
         elif abs(offset+duration+tail-length)>1e-6:
             issues.append('内容时长与首尾余量不等于生成时长')
+    elif check_trim and (offset != 0 or tail != 0):
+        issues.append('有首尾余量时须声明generation_duration')
     ids=set(); previous=-1; role_end={}; transcript=[]
     windows=shot.get('interludes',[])
     if not isinstance(windows,list):
@@ -71,7 +73,11 @@ def check(shot, prompt=None, profile=None):
             previous=a
             if a<role_end.get(role,-1): issues.append('同一演唱角色字词时码重叠')
             role_end[role]=b
-        if t.get('origin')=='transcript': transcript.append(t.get('text',''))
+        if t.get('origin')=='transcript':
+            transcript.append(t.get('text',''))
+            if check_trim and valid and finite(offset) and finite(duration):
+                if a < offset - 1e-6 or b > offset + duration + 1e-6:
+                    issues.append('原词落入裁掉的首尾余量：' + str(identifier))
         elif t.get('origin')=='adlib':
             if shot.get('adlib_authorized') is not True or not shot.get('adlib_authorization_note'):
                 issues.append('新增填充缺少真实授权依据')

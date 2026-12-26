@@ -1,13 +1,13 @@
 """Synthetic timing and PCM fixtures only; no media generation or ASR."""
 import copy, unittest, wave
 from pathlib import Path
-from test_handoff import HandoffTests as Fixtures
+import test_handoff
 from handoff_core import load_json,save_json,validate,MANIFEST
 from cut_integer_audio import cut
 
 class WordTimingTests(unittest.TestCase):
     def setUp(self):
-        self.f=Fixtures(); self.f.setUp()
+        self.f=test_handoff.HandoffTests(); self.f.setUp()
         self.plan=copy.deepcopy(self.f.plan)
         self.plan['project']['prompt_timing_contract']='word-timeline/1'
         self.shot=self.plan['shots'][0]; self.shot['lyrics']=['你好']
@@ -51,6 +51,16 @@ class WordTimingTests(unittest.TestCase):
         with self.assertRaises(ValueError): cut(src,self.f.root/'bad.wav',0,1,0)
     def test_integer_audio_mapping(self):
         self.shot.update(duration=0.75,source_range={'start':0,'end':0.75},generation_duration=1,content_offset=0.125,pad_tail=0.125)
+        # Unshifted 0.100s first syllable starts 25ms before the cut.
+        errors = self.f.package(self.plan)[1]['shots']['shot01']
+        self.assertIn('原词落入裁掉的首尾余量：t1', errors)
+        for token in self.shot['word_timeline']:
+            token['start'] += self.shot['content_offset']
+            token['end'] += self.shot['content_offset']
+        self.assertTrue(self.f.package(self.plan)[1]['ok'])
+        self.shot['word_timeline'][-1]['end'] = 0.876
+        self.assertIn('原词落入裁掉的首尾余量：t2', self.f.package(self.plan)[1]['shots']['shot01'])
+        self.shot['word_timeline'][-1]['end'] = 0.875
         self.assertTrue(self.f.package(self.plan)[1]['ok'])
         self.shot['generation_duration']=1.1
         self.assertFalse(self.f.package(self.plan)[1]['ok'])

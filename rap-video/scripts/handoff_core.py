@@ -1,10 +1,14 @@
 """Portable preparation-to-execution handoff contract. Standard library only."""
 from pathlib import Path, PurePosixPath
+from functools import wraps
 import hashlib
 import json
 import math
 import re
+import time
+from tempfile import NamedTemporaryFile
 import wave
+from dispatch import check_dispatch, request_fields, fingerprint
 from word_timing import CONTRACT, check as check_word_timing
 
 SCHEMA = 'rap-handoff/1'
@@ -23,9 +27,40 @@ def load_json(path):
 def save_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + '.writing')
-    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    tmp.replace(path)
+    payload = json.dumps(value, ensure_ascii=False, indent=2) + '\n'
+    stream = NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, suffix='.writing', delete=False)
+    tmp = Path(stream.name)
+    try:
+        with stream:
+            stream.write(payload)
+        # A Windows reader can briefly deny replacement. Retry only the local
+        # rename, never a generation, claim, status transition or whole build.
+        for delay in (0.02, 0.06, 0.15, 0.3, None):
+            try:
+                tmp.replace(path)
+                return
+            except PermissionError as exc:
+                if getattr(exc, 'winerror', None) not in (5, 32, 33) or delay is None:
+                    raise
+                time.sleep(delay)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def exclusive_progress(func):
+    """Serialize read-modify-write, including scope changes."""
+    @wraps(func)
+    def locked(root, *args, **kwargs):
+        lock = Path(root).resolve() / '.progress.lock'
+        try:
+            lock.mkdir()
+        except FileExistsError:
+            raise ValueError('进度已锁定；先核查其他进程及远端任务，勿重复提交')
+        try:
+            return func(root, *args, **kwargs)
+        finally:
+            lock.rmdir()
+    return locked
 
 
 def digest(path):
@@ -55,6 +90,20 @@ def number(value):
 
 def clock(seconds):
     return f'{int(seconds // 60):02d}:{seconds % 60:06.3f}'
+
+
+def check_clip_mapping(shot, asset, rate):
+    cut = asset.get('cut')
+    if cut is None:
+        return []
+    if not isinstance(cut, dict) or cut.get('clip_sha256') != asset.get('sha256') or cut.get('sample_rate') != rate:
+        return ['切片与原裁切记录的哈希或采样率不一致']
+    pairs = [(shot.get('source_range', {}).get(k), cut.get('source_range', {}).get(k)) for k in ('start', 'end')]
+    pairs += [(shot.get(k, 0), cut.get(k)) for k in ('duration', 'content_offset', 'pad_tail')]
+    pairs.append((shot.get('generation_duration', shot.get('duration')), cut.get('generation_duration')))
+    if any(not number(a) or not number(b) or abs(a-b) > 1/rate + 1e-9 for a,b in pairs):
+        return ['本镜原歌区间或补零与切片记录不符，检查是否拿错等长音频']
+    return []
 
 
 def media_check(path, kind):
@@ -92,6 +141,11 @@ def _validate_impl(root, inspect_progress=True):
         return {'ok': False, 'errors': ['无法读取项目清单：' + str(exc)], 'warnings': [], 'shots': {}, 'generation_capabilities_verified': False}
     if m.get('schema_version') != SCHEMA:
         errors.append('不支持的schema_version')
+    dispatch = m.get('dispatch_version') == 1
+    if 'dispatch_version' in m and not dispatch:
+        errors.append('未知逐镜提交版本')
+    if 'dispatch_version' not in m:
+        warnings.append('旧包无逐镜提交合约，人工核对附件编号及提示词')
     project = m.get('project', {})
     profile = project.get('execution_profile')
     if profile is None:
@@ -101,7 +155,10 @@ def _validate_impl(root, inspect_progress=True):
     if profile == 'muse_timeline' and (project.get('accept_approximate_timing') is not True or not isinstance(project.get('execution_profile_authorization'), str) or not project['execution_profile_authorization'].strip()):
         errors.append('Muse版须有接受近似表演/后配原歌的真实用户选择依据')
     if project.get('prompt_timing_contract') != CONTRACT:
-        warnings.append('旧包未启用完整字词时序合约；不能称为新版时序检查通过')
+        if dispatch:
+            errors.append('新包缺少完整字词时序合约')
+        else:
+            warnings.append('旧包未启用完整字词时序合约；不能称为新版时序检查通过')
     performance_mode = project.get('performance_mode')
     if performance_mode is None:
         warnings.append('旧包未记录performance_mode；执行前须核对Battle或舞台演唱路线')
@@ -136,6 +193,14 @@ def _validate_impl(root, inspect_progress=True):
             asset['__errors'].append(str(exc))
         if asset['__errors']:
             warnings.append('素材' + aid + '：' + '；'.join(asset['__errors']))
+    locks = project.get('identity_locks', {})
+    if not isinstance(locks, dict) or any(not key.strip() or not isinstance(aid, str)
+                                          or assets.get(aid, {}).get('kind') != 'image'
+                                          for key, aid in locks.items()):
+        errors.append('identity_locks 须将固定角色槽位映射到已有图片ID')
+        locks = {}
+    elif len({assets[aid].get('sha256') for aid in locks.values()}) != len(locks):
+        errors.append('不能用同一张角色卡锁定多个角色')
     ids, orders = set(), set()
     selected = m.get('shots', [])
     if not selected:
@@ -206,6 +271,7 @@ def _validate_impl(root, inspect_progress=True):
                             with wave.open(str(relative_file(root, assets[aid]['path'])), 'rb') as w:
                                 actual = w.getnframes() / w.getframerate()
                                 sample_tolerance = 1 / w.getframerate() + 1e-9
+                                issues.extend(check_clip_mapping(shot, assets[aid], w.getframerate()))
                             tolerance = sample_tolerance if 'generation_duration' in shot else 0.05
                             if number(generation_duration) and abs(actual - generation_duration) > tolerance:
                                 issues.append('片段WAV实际长度不匹配；不能拿整首音频当切片')
@@ -229,7 +295,8 @@ def _validate_impl(root, inspect_progress=True):
                     count = requirement.get('min_count')
                     if role not in allowed_roles or not isinstance(count, int) or isinstance(count, bool) or count < 1:
                         issues.append('参考用途数量要求无效')
-                    elif len({b.get('asset_id') for b in bindings if b.get('role') == role and b.get('send_to_generator') is True}) < count:
+                    elif len({assets.get(b.get('asset_id'), {}).get('sha256') if dispatch else b.get('asset_id')
+                              for b in bindings if b.get('role') == role and b.get('send_to_generator') is True}) < count:
                         issues.append('参考用途' + role + '缺少不同实际素材，至少需要' + str(count))
         elif mode != 'image_start':
             issues.append('input_mode须为image_start/multi_reference')
@@ -277,32 +344,40 @@ def _validate_impl(root, inspect_progress=True):
             issues.append('未记录导演范本或原创设计来源')
         for field in ['prompt_path', 'task_path', 'bindings_path']:
             try:
-                if not relative_file(root, shot.get(field)).is_file():
+                path = relative_file(root, shot.get(field))
+                if not path.is_file():
                     issues.append('缺少镜头文件：' + field)
-            except ValueError as exc:
+                elif dispatch and field == 'task_path' and digest(path) != shot.get('task_sha256'):
+                    issues.append('任务页指纹不符')
+            except (ValueError, OSError) as exc:
                 issues.append(str(exc))
-        if project.get('prompt_timing_contract') == CONTRACT:
-            issues.extend(check_word_timing(shot, profile=profile))
+        if dispatch and fingerprint(request_fields(project, shot, assets)) != shot.get('request_sha256'):
+            issues.append('本镜提交参数、时码或附件指纹不符')
+        prompt = None
         try:
             prompt = relative_file(root, shot.get('prompt_path')).read_text(encoding='utf-8')
+            if dispatch or 'prompt_sha256' in shot:
+                if digest(relative_file(root, shot['prompt_path'])) != shot.get('prompt_sha256'):
+                    issues.append('提示词指纹不符，请从计划重建新包')
+                issues.extend(check_dispatch(shot, assets, profile, prompt, locks))
             if not prompt.strip() or SLOTS.search(prompt):
                 issues.append('执行提示词为空或仍含占位词')
             if re.search(r'(?i)[a-z]:[\\/]|file://|(?:^|[\s(])/(?:Users|home|mnt|tmp|media|Volumes)/', prompt):
                 issues.append('执行提示词含本机绝对路径，不能搬迁')
-            if project.get('prompt_timing_contract') == CONTRACT:
-                issues.extend(check_word_timing(shot, prompt=prompt, profile=profile))
             camera_text = json.dumps(camera, ensure_ascii=False)
             if SLOTS.search(camera_text):
                 issues.append('导演计划仍含占位词')
         except (OSError, ValueError):
-            pass
+            issues.append('提示词不可读')
+        if project.get('prompt_timing_contract') == CONTRACT:
+            issues.extend(check_word_timing(shot, prompt=prompt, profile=profile, check_trim=dispatch))
         try:
             sidecar = load_json(relative_file(root, shot.get('bindings_path')))
             expected = [{'slot':b.get('slot'), 'asset_id':b.get('asset_id'), 'role':b.get('role'), 'path':assets.get(b.get('asset_id'),{}).get('path'), 'send_to_generator':b.get('send_to_generator')} for b in bindings]
             if sidecar != expected:
                 issues.append('素材引用文件与主清单不一致')
         except (OSError, ValueError):
-            pass
+            issues.append('素材引用不可读或JSON损坏')
         shot_errors[sid] = list(dict.fromkeys(issues))
     if inspect_progress:
         try:
@@ -319,16 +394,24 @@ def _validate_impl(root, inspect_progress=True):
                 errors.append('范围未确认时不应预选镜头')
             elif scope.get('mode') in {'subset','all'} and (not scope.get('shot_ids') or not scope.get('reason')):
                 errors.append('已选择执行范围但缺镜头或选择依据')
+            requests = {s['id']: s.get('request_sha256') for s in selected}
             for sid, row in rows.items():
+                if sid not in shot_errors:
+                    continue
+                if dispatch and row.get('request_sha256') and row['request_sha256'] != requests[sid]:
+                    shot_errors[sid].append('已登记尝试与当前提交指纹不符，请核查包版本')
+                attempts = row.get('attempts', 0)
+                if type(attempts) is not int or attempts < 0 or attempts > 2:
+                    errors.append('镜头尝试次数无效：' + sid)
                 if row.get('status') not in SHOT_STATES:
                     errors.append('镜头执行状态无效：' + sid)
                 if row.get('status') in {'needs_review', 'approved'}:
                     try:
                         output = relative_file(root, row.get('output'))
                         if not output.is_file() or not row.get('output_sha256') or digest(output) != row.get('output_sha256'):
-                            errors.append('执行进度中的视频输出缺失或哈希不符：' + sid)
+                            shot_errors[sid].append('执行进度中的视频输出缺失或哈希不符：' + sid)
                     except (ValueError, OSError) as exc:
-                        errors.append('输出路径无效：' + str(exc))
+                        shot_errors[sid].append('输出路径无效：' + str(exc))
                 if row.get('status') == 'approved' and not row.get('review_note'):
                     errors.append('已确认视频缺少实际验收说明：' + sid)
         except (OSError, ValueError):

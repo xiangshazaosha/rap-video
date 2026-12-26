@@ -1,3 +1,4 @@
 interface:
-  display_name: "rap-video"
-  short_description: "正常版：默认交接包，支持Muse和Seedance音频参考路线"
+  display_name: "rap-video · 古人说唱"
+  short_description: "准备交接包，选接视频 MCP 或 API，回片自动筛查角色与音画偏移"
+  default_prompt: "用 $rap-video 检查可用的视频工具，优先复用 Flova。首次让我选已有 MCP、自有视频 API 或只做交接包。帮我配置并预检，不上传、不生成。"
